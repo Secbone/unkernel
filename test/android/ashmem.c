@@ -48,6 +48,11 @@ static int check(int seals)
 		char *p = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0);
 		CHECK(p != MAP_FAILED && p[0] == 42);
 		CHECK(mprotect(p, 4096, PROT_READ | PROT_WRITE) == -1 && errno == EACCES);
+		// A writable private mapping is a copy, not write access to the shared region.
+		volatile char *copy = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+		CHECK(copy != MAP_FAILED && copy[0] == 42);
+		copy[0] = 17;
+		CHECK(copy[0] == 17 && p[0] == 42);
 		_exit(0);
 	}
 	close(pair[1]);
@@ -72,6 +77,7 @@ static int check(int seals)
 	close(fd);
 	close(pair[0]);
 	CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	CHECK(p[0] == 42);
 	munmap(p, 4096);
 	return 0;
 }
