@@ -534,7 +534,7 @@ layer: boot to a prompt 0.25 s (Alpine) and 0.32 s (Debian) from
   LineageSetupWizard sets, as soon as the settings service answers, and a
   fresh data disk's first look; once the boot completed no lock screen,
   Fennec as the browser role), after boot completed `kw-apps.sh` (app-ops); early properties
-  (`sys.use_memfd`: no ashmem device; the music stream's first volume; no
+  (`sys.use_memfd`: the system's shared memory as memfd, not through the kernel's `/dev/ashmem`; the music stream's first volume; no
   lock screen; `ro.hw_timeout_multiplier`; `config.disable_cameraservice`:
   no camera service, so nothing retries it); the vendor's module loader
   replaced by `/system/bin/true` (no modules); `nonencrypted` triggered

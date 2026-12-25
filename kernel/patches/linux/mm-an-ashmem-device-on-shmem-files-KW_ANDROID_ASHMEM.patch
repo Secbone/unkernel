@@ -1,0 +1,472 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Secbone <Secbone@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 22:58:52 +0000
+Subject: [PATCH] mm: an ashmem device on shmem files (KW_ANDROID_ASHMEM)
+
+Android's ashmem driver left mainline in 5.18. The android variant gives
+the system its shared memory as memfd, and libcutils takes that while
+sys.use_memfd is set, but apps' own ashmem code, Chromium's in the WebView
+cores that apps ship, asks /dev/ashmem for regions and relies on what the
+driver promised: a region that ASHMEM_SET_PROT_MASK made read-only cannot
+be mapped writable at all, shared or private. memfd cannot promise that,
+as a writable private mapping of a sealed memfd is a copy of it, and the
+cores stop on their check for it (SIGILL) when they get memfd.
+
+With the new option, off by default and on only in the android variant
+(arch/wasm/configs/android.config), /dev/ashmem is a misc device whose
+open files are regions on shmem files (mm/ashmem_dev.c), written from
+scratch to the driver's rules:
+
+- The size is fixed by ASHMEM_SET_SIZE before the first mapping, which
+  makes the shmem file that holds the pages, named "dev/ashmem/<name>".
+  Every shared mapping of the region maps that file; a private mapping
+  is anonymous memory, as the driver made it.
+- ASHMEM_SET_NAME before that, ASHMEM_GET_NAME, ASHMEM_GET_SIZE and
+  ASHMEM_GET_FILE_ID (the inode number).
+- ASHMEM_SET_PROT_MASK: bits only go; a mapping that asks for one that
+  is gone is refused with EPERM, and no mapping may gain one back with
+  mprotect(). ASHMEM_GET_PROT_MASK answers the mask.
+- PIN, UNPIN, GET_PIN_STATUS: the range is checked as the driver checked
+  it; nothing is ever purged. PURGE_ALL_CACHES: 0 (CAP_SYS_ADMIN).
+- read() and llseek() on the shmem file; no write(), as the driver.
+
+A mapping's file is set in the device's mmap_prepare(), which this
+kernel lets a file's mmap_prepare() do (mm/vma.c takes the reference);
+shmem_file_mmap_prepare() is shmem's own for a file other than the one
+mapped (CONFIG_KW_ANDROID_ASHMEM, so the other builds' code is as it
+was). The ioctl numbers are in mm/ashmem.h, which the memfd
+compatibility shares.
+---
+ mm/Kconfig      |  11 ++
+ mm/Makefile     |   1 +
+ mm/ashmem_dev.c | 337 ++++++++++++++++++++++++++++++++++++++++++++++++
+ mm/internal.h   |   5 +
+ mm/shmem.c      |  19 +++
+ 5 files changed, 373 insertions(+)
+ create mode 100644 mm/ashmem_dev.c
+
+diff --git a/mm/Kconfig b/mm/Kconfig
+--- a/mm/Kconfig
++++ b/mm/Kconfig
+@@ -1362,6 +1362,17 @@ config KW_ANDROID_MEMFD_ASHMEM
+ 	  Other files are unchanged. Only for the android variant; if
+ 	  unsure, say N.
+ 
++config KW_ANDROID_ASHMEM
++	bool "Android's ashmem device on shmem files (android variant)"
++	depends on SHMEM
++	help
++	  /dev/ashmem with Android's ashmem ioctls, its regions on shmem
++	  files (mm/ashmem_dev.c): ASHMEM_SET_PROT_MASK takes protection
++	  bits away for good, and no mapping, shared or private, may ask
++	  for one that is gone. Android apps' own ashmem code expects
++	  this of the device; memfd cannot give it. Only for the android
++	  variant; if unsure, say N.
++
+ config SECRETMEM
+ 	default y
+ 	bool "Enable memfd_secret() system call" if EXPERT
+diff --git a/mm/Makefile b/mm/Makefile
+--- a/mm/Makefile
++++ b/mm/Makefile
+@@ -148,6 +148,7 @@ obj-$(CONFIG_ZONE_DEVICE) += memremap.o
+ obj-$(CONFIG_HMM_MIRROR) += hmm.o
+ obj-$(CONFIG_MEMFD_CREATE) += memfd.o
+ obj-$(CONFIG_KW_ANDROID_MEMFD_ASHMEM) += memfd_ashmem.o
++obj-$(CONFIG_KW_ANDROID_ASHMEM) += ashmem_dev.o
+ obj-$(CONFIG_MAPPING_DIRTY_HELPERS) += mapping_dirty_helpers.o
+ obj-$(CONFIG_PTDUMP) += ptdump.o
+ obj-$(CONFIG_PAGE_REPORTING) += page_reporting.o
+diff --git a/mm/ashmem_dev.c b/mm/ashmem_dev.c
+new file mode 100644
+--- /dev/null
++++ b/mm/ashmem_dev.c
+@@ -0,0 +1,337 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Android's ashmem device on shmem files (CONFIG_KW_ANDROID_ASHMEM, the android variant).
++ *
++ * /dev/ashmem, with the ioctls and the rules Android's ashmem driver (drivers/staging/android/
++ * ashmem.c, which mainline has not had since 5.18) gave it: an open file is a region whose size
++ * ASHMEM_SET_SIZE fixes before the first mapping; the first mapping makes the shmem file that
++ * holds the pages, and every mapping of the region maps that file, shared, or is anonymous
++ * memory as the driver made private mappings; ASHMEM_SET_PROT_MASK only takes protection bits
++ * away, and a mapping may not ask for one that is gone, shared or private, nor gain it back
++ * with mprotect(). Apps' own ashmem code depends on the last rule: Chromium's (WebView cores
++ * among them) checks that a region it made read-only cannot be mapped writable, which memfd
++ * cannot promise, as a writable private mapping of a sealed memfd is a copy of it.
++ *
++ * Nothing is ever purged: PIN answers ASHMEM_NOT_PURGED, UNPIN 0, GET_PIN_STATUS ASHMEM_IS_PINNED,
++ * and the range is checked as the driver checked it.
++ */
++
++#include <linux/capability.h>
++#include <linux/fs.h>
++#include <linux/init.h>
++#include <linux/ioctl.h>
++#include <linux/miscdevice.h>
++#include <linux/module.h>
++#include <linux/mm.h>
++#include <linux/mman.h>
++#include <linux/mutex.h>
++#include <linux/personality.h>
++#include <linux/printk.h>
++#include <linux/proc_fs.h>
++#include <linux/seq_file.h>
++#include <linux/shmem_fs.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
++#include "ashmem.h"
++#include "internal.h"
++
++#define ASHMEM_NAME_PREFIX	"dev/ashmem/"
++#define ASHMEM_NAME_PREFIX_LEN	(sizeof(ASHMEM_NAME_PREFIX) - 1)
++#define PROT_MASK		(PROT_READ | PROT_WRITE | PROT_EXEC)
++
++struct ashmem_area {
++	char name[ASHMEM_NAME_LEN];	/* "dev/ashmem/" and the name ASHMEM_SET_NAME gave */
++	struct file *file;		/* the shmem file that holds the pages; the first mapping makes it */
++	size_t size;			/* ASHMEM_SET_SIZE */
++	unsigned long prot_mask;	/* the protection bits a mapping may still ask for */
++};
++
++static DEFINE_MUTEX(ashmem_mutex);
++
++static long set_name(struct ashmem_area *asma, void __user *name)
++{
++	long ret = 0;
++
++	mutex_lock(&ashmem_mutex);
++	/* The name names the shmem file, so it cannot change once that file exists. */
++	if (asma->file) {
++		ret = -EINVAL;
++		goto out;
++	}
++	if (strncpy_from_user(asma->name + ASHMEM_NAME_PREFIX_LEN, name,
++			      ASHMEM_NAME_LEN - ASHMEM_NAME_PREFIX_LEN) < 0)
++		ret = -EFAULT;
++out:
++	mutex_unlock(&ashmem_mutex);
++	return ret;
++}
++
++static long get_name(struct ashmem_area *asma, void __user *name)
++{
++	size_t len = strnlen(asma->name + ASHMEM_NAME_PREFIX_LEN, ASHMEM_NAME_LEN - ASHMEM_NAME_PREFIX_LEN);
++
++	if (copy_to_user(name, asma->name + ASHMEM_NAME_PREFIX_LEN, len + 1))
++		return -EFAULT;
++	return 0;
++}
++
++static long set_prot_mask(struct ashmem_area *asma, unsigned long prot)
++{
++	long ret = 0;
++
++	mutex_lock(&ashmem_mutex);
++	/* The user can only remove, not add, protection bits. */
++	if ((asma->prot_mask & prot) != prot) {
++		ret = -EINVAL;
++		goto out;
++	}
++	/* Does the application expect PROT_READ to imply PROT_EXEC? */
++	if ((prot & PROT_READ) && (current->personality & READ_IMPLIES_EXEC))
++		prot |= PROT_EXEC;
++	asma->prot_mask = prot;
++out:
++	mutex_unlock(&ashmem_mutex);
++	return ret;
++}
++
++static long ashmem_pin(struct ashmem_area *asma, unsigned int cmd, void __user *uarg)
++{
++	struct ashmem_pin pin;
++	u64 size = PAGE_ALIGN(asma->size);
++	u64 off, len;
++
++	if (copy_from_user(&pin, uarg, sizeof(pin)))
++		return -EFAULT;
++	off = pin.offset;
++	len = pin.len;
++	/* Per custom, you can pass zero for len to mean "everything onward". */
++	if (!len)
++		len = off < size ? size - off : 0;
++	if (!size || ((off | len) & ~PAGE_MASK) || off + len > size)
++		return -EINVAL;
++	if (cmd == ASHMEM_GET_PIN_STATUS)
++		return ASHMEM_IS_PINNED;
++	return cmd == ASHMEM_PIN ? ASHMEM_NOT_PURGED : 0;
++}
++
++static long ashmem_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	struct ashmem_area *asma = file->private_data;
++	void __user *uarg = (void __user *)arg;
++	long ret = -ENOTTY;
++
++	switch (cmd) {
++	case ASHMEM_SET_NAME:
++		ret = set_name(asma, uarg);
++		break;
++	case ASHMEM_GET_NAME:
++		ret = get_name(asma, uarg);
++		break;
++	case ASHMEM_SET_SIZE:
++		ret = -EINVAL;
++		mutex_lock(&ashmem_mutex);
++		/* The size is the shmem file's, so it is fixed before the file exists. */
++		if (!asma->file) {
++			asma->size = (size_t)arg;
++			ret = 0;
++		}
++		mutex_unlock(&ashmem_mutex);
++		break;
++	case ASHMEM_GET_SIZE:
++		ret = asma->size;
++		break;
++	case ASHMEM_SET_PROT_MASK:
++		ret = set_prot_mask(asma, arg);
++		break;
++	case ASHMEM_GET_PROT_MASK:
++		ret = asma->prot_mask;
++		break;
++	case ASHMEM_PIN:
++	case ASHMEM_UNPIN:
++	case ASHMEM_GET_PIN_STATUS:
++		ret = ashmem_pin(asma, cmd, uarg);
++		break;
++	case ASHMEM_PURGE_ALL_CACHES:
++		ret = capable(CAP_SYS_ADMIN) ? 0 : -EPERM;
++		break;
++	case ASHMEM_GET_FILE_ID:
++		mutex_lock(&ashmem_mutex);
++		if (asma->file)
++			ret = put_user((u64)file_inode(asma->file)->i_ino, (u64 __user *)uarg);
++		else
++			ret = -EINVAL;
++		mutex_unlock(&ashmem_mutex);
++		break;
++	}
++
++	return ret;
++}
++
++/* Is a mapping that asks for this protection bit refused? */
++static bool ashmem_denies(struct ashmem_area *asma, const vma_flags_t *flags,
++			  int prot, vma_flag_t bit)
++{
++	return !(asma->prot_mask & prot) && vma_flags_test(flags, bit);
++}
++
++static int ashmem_mmap_prepare(struct vm_area_desc *desc)
++{
++	struct ashmem_area *asma = desc->file->private_data;
++	struct file *vmfile;
++	int ret;
++
++	mutex_lock(&ashmem_mutex);
++
++	/* The user needs to SET_SIZE before mapping. */
++	if (!asma->size) {
++		ret = -EINVAL;
++		goto out;
++	}
++	/* A requested mapping size larger than the region's. */
++	if (desc->end - desc->start > PAGE_ALIGN(asma->size)) {
++		ret = -EINVAL;
++		goto out;
++	}
++	/* The requested protection bits must match the allowed protection mask. */
++	if (ashmem_denies(asma, &desc->vma_flags, PROT_READ, VMA_READ_BIT) ||
++	    ashmem_denies(asma, &desc->vma_flags, PROT_WRITE, VMA_WRITE_BIT) ||
++	    ashmem_denies(asma, &desc->vma_flags, PROT_EXEC, VMA_EXEC_BIT)) {
++		ret = -EPERM;
++		goto out;
++	}
++	if (!(asma->prot_mask & PROT_READ))
++		vma_flags_clear(&desc->vma_flags, VMA_MAYREAD_BIT);
++	if (!(asma->prot_mask & PROT_WRITE))
++		vma_flags_clear(&desc->vma_flags, VMA_MAYWRITE_BIT);
++	if (!(asma->prot_mask & PROT_EXEC))
++		vma_flags_clear(&desc->vma_flags, VMA_MAYEXEC_BIT);
++
++	/* ... and the first mapping allocates the backing shmem file, named as the region is. */
++	if (!asma->file) {
++		vmfile = shmem_kernel_file_setup(asma->name, asma->size, desc->vma_flags);
++		if (IS_ERR(vmfile)) {
++			ret = PTR_ERR(vmfile);
++			goto out;
++		}
++		vmfile->f_mode |= FMODE_LSEEK;
++		asma->file = vmfile;
++	}
++	/* The mapping maps that file; the mmap core takes this reference. */
++	desc->vm_file = get_file(asma->file);
++	if (vma_flags_test(&desc->vma_flags, VMA_SHARED_BIT)) {
++		ret = shmem_file_mmap_prepare(asma->file, desc);
++	} else {
++		/* A private mapping is anonymous memory, as the driver made it. */
++		desc->vm_ops = NULL;
++		ret = 0;
++	}
++out:
++	mutex_unlock(&ashmem_mutex);
++	return ret;
++}
++
++static int ashmem_open(struct inode *inode, struct file *file)
++{
++	struct ashmem_area *asma = kzalloc(sizeof(*asma), GFP_KERNEL);
++
++	if (!asma)
++		return -ENOMEM;
++	memcpy(asma->name, ASHMEM_NAME_PREFIX, ASHMEM_NAME_PREFIX_LEN);
++	asma->prot_mask = PROT_MASK;
++	file->private_data = asma;
++	return 0;
++}
++
++static int ashmem_release(struct inode *inode, struct file *file)
++{
++	struct ashmem_area *asma = file->private_data;
++
++	if (asma->file)
++		fput(asma->file);
++	kfree(asma);
++	return 0;
++}
++
++static ssize_t ashmem_read_iter(struct kiocb *iocb, struct iov_iter *iter)
++{
++	struct ashmem_area *asma = iocb->ki_filp->private_data;
++	struct file *vmfile = READ_ONCE(asma->file);
++	ssize_t ret;
++
++	/* If size is not set, or set to 0, always return EOF. */
++	if (!asma->size)
++		return 0;
++	/* asma->file, once set, stays until ashmem_release, which drops the last reference to it. */
++	if (!vmfile)
++		return -EBADF;
++	/* The shmem file's position follows, as llseek() reads it. */
++	mutex_lock(&ashmem_mutex);
++	ret = vfs_iter_read(vmfile, iter, &iocb->ki_pos, 0);
++	if (ret > 0)
++		vmfile->f_pos = iocb->ki_pos;
++	mutex_unlock(&ashmem_mutex);
++	return ret;
++}
++
++static loff_t ashmem_llseek(struct file *file, loff_t offset, int origin)
++{
++	struct ashmem_area *asma = file->private_data;
++	struct file *vmfile = READ_ONCE(asma->file);
++	loff_t ret;
++
++	if (!asma->size)
++		return -EINVAL;
++	if (!vmfile)
++		return -EBADF;
++	mutex_lock(&ashmem_mutex);
++	ret = vfs_llseek(vmfile, offset, origin);
++	mutex_unlock(&ashmem_mutex);
++	if (ret >= 0)
++		file->f_pos = vmfile->f_pos;
++	return ret;
++}
++
++#ifdef CONFIG_PROC_FS
++static void ashmem_show_fdinfo(struct seq_file *m, struct file *file)
++{
++	struct ashmem_area *asma = file->private_data;
++
++	mutex_lock(&ashmem_mutex);
++	if (asma->file)
++		seq_printf(m, "inode:\t%llu\n", (unsigned long long)file_inode(asma->file)->i_ino);
++	if (asma->name[ASHMEM_NAME_PREFIX_LEN] != '\0')
++		seq_printf(m, "name:\t%s\n", asma->name + ASHMEM_NAME_PREFIX_LEN);
++	seq_printf(m, "size:\t%zu\n", asma->size);
++	mutex_unlock(&ashmem_mutex);
++}
++#else
++#define ashmem_show_fdinfo NULL
++#endif
++
++static const struct file_operations ashmem_fops = {
++	.owner = THIS_MODULE,
++	.open = ashmem_open,
++	.release = ashmem_release,
++	.read_iter = ashmem_read_iter,
++	.llseek = ashmem_llseek,
++	.mmap_prepare = ashmem_mmap_prepare,
++	.unlocked_ioctl = ashmem_ioctl,
++	.show_fdinfo = ashmem_show_fdinfo,
++};
++
++static struct miscdevice ashmem_misc = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name = "ashmem",
++	.fops = &ashmem_fops,
++};
++
++static int __init ashmem_dev_init(void)
++{
++	int ret = misc_register(&ashmem_misc);
++
++	if (ret)
++		pr_err("ashmem: misc_register failed: %d\n", ret);
++	return ret;
++}
++device_initcall(ashmem_dev_init);
+diff --git a/mm/internal.h b/mm/internal.h
+--- a/mm/internal.h
++++ b/mm/internal.h
+@@ -1660,4 +1660,9 @@ bool shmem_file_is_memfd(struct file *file);
+ long memfd_ashmem_ioctl(struct file *file, unsigned int cmd, unsigned long arg);
+ #endif
+ 
++#ifdef CONFIG_KW_ANDROID_ASHMEM
++/* mm/ashmem_dev.c maps a shmem file of its own: the mmap_prepare of such a file (mm/shmem.c). */
++int shmem_file_mmap_prepare(struct file *file, struct vm_area_desc *desc);
++#endif
++
+ #endif	/* __MM_INTERNAL_H */
+diff --git a/mm/shmem.c b/mm/shmem.c
+--- a/mm/shmem.c
++++ b/mm/shmem.c
+@@ -2922,8 +2922,26 @@ int shmem_lock(struct file *file, int lock, struct ucounts *ucounts)
+ 	return retval;
+ }
+ 
++#ifdef CONFIG_KW_ANDROID_ASHMEM
++int shmem_file_mmap_prepare(struct file *file, struct vm_area_desc *desc)
++{
++	struct inode *inode = file_inode(file);
++
++	file_accessed(file);
++	/* This is anonymous shared memory if it is unlinked at the time of mmap */
++	if (inode->i_nlink)
++		desc->vm_ops = &shmem_vm_ops;
++	else
++		desc->vm_ops = &shmem_anon_vm_ops;
++	return 0;
++}
++#endif
++
+ static int shmem_mmap_prepare(struct vm_area_desc *desc)
+ {
++#ifdef CONFIG_KW_ANDROID_ASHMEM
++	return shmem_file_mmap_prepare(desc->file, desc);
++#else
+ 	struct file *file = desc->file;
+ 	struct inode *inode = file_inode(file);
+ 
+@@ -2934,6 +2952,7 @@ static int shmem_mmap_prepare(struct vm_area_desc *desc)
+ 	else
+ 		desc->vm_ops = &shmem_anon_vm_ops;
+ 	return 0;
++#endif
+ }
+ 
+ static int shmem_file_open(struct inode *inode, struct file *file)

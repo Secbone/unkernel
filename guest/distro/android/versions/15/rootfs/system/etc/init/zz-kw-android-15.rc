@@ -9,8 +9,9 @@ on early-init
     # 15's MediaProvider fails a file's create or open when FUSE passthrough fails (this kernel's needs CAP_SYS_ADMIN)
     setprop persist.sys.fuse.passthrough.enable false
 
-# 15's init.rc turns memfd off at post-fs-data and the kernel has no ashmem device: on again (this action runs after
-# init.rc's), or system_server stops at its first shared memory.
+# 15's init.rc turns memfd off at post-fs-data, which would send the system's shared memory through the kernel's
+# /dev/ashmem instead of memfd: on again (this action runs after init.rc's), or system_server stops at its first
+# shared memory.
 on post-fs-data
     setprop sys.use_memfd true
 

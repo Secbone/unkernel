@@ -39,10 +39,10 @@ calls.
 
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
- arch/wasm/configs/android.config | 101 ++++++++++++
+ arch/wasm/configs/android.config | 105 ++++++++++++
  arch/wasm/configs/kw_defconfig   | 270 +++++++++++++++++++++++++++++++
  arch/wasm/configs/kw_smp.config  |  40 +++++
- 3 files changed, 411 insertions(+)
+ 3 files changed, 415 insertions(+)
  create mode 100644 arch/wasm/configs/android.config
  create mode 100644 arch/wasm/configs/kw_defconfig
  create mode 100644 arch/wasm/configs/kw_smp.config
@@ -51,7 +51,7 @@ diff --git a/arch/wasm/configs/android.config b/arch/wasm/configs/android.config
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/configs/android.config
-@@ -0,0 +1,101 @@
+@@ -0,0 +1,105 @@
 +# The android variant: merged over kw_defconfig (and kw_smp.config) when
 +# kernel/build.sh runs with KW_EXTRA_CONFIG=android.config, for LineageOS
 +# 24 (Android 17): what Android needs that the defaults lack, and the
@@ -141,6 +141,10 @@ new file mode 100644
 +# The options of patches of their own, off in every other build.
 +# Android's ashmem as ioctls on memfd files (mainline has no /dev/ashmem).
 +CONFIG_KW_ANDROID_MEMFD_ASHMEM=y
++# Android's ashmem device (/dev/ashmem) on shmem files: the regions apps'
++# own ashmem code asks the device for, with ASHMEM_SET_PROT_MASK meaning
++# what it meant on Android's kernels.
++CONFIG_KW_ANDROID_ASHMEM=y
 +# BPF ring buffers under VMALLOC_FLAT (netd.o's packet trace ring).
 +CONFIG_KW_ANDROID_BPF_RINGBUF_FLAT=y
 +# Efficient unaligned access (the BPF verifier then takes the rawip

@@ -97,8 +97,8 @@ on early-init
     # the default wallpaper: the first look's (look.sh first: androidboot.kw_look on the kernel command line, light,
     # else dark), whose colours the first boot's palette comes from
     setprop ro.config.wallpaper /product/media/wallpaper/kw-${ro.kw.first_look:-dark}.png
-    # shared memory as memfd in every process: libcutils' use_memfd() otherwise picks the ashmem device, which this
-    # kernel does not have, for apps that target SDK 36 or lower (Bitmap.asShared, SharedMemory)
+    # shared memory as memfd in every process: libcutils' use_memfd() otherwise picks the kernel's /dev/ashmem for
+    # apps that target SDK 36 or lower (Bitmap.asShared, SharedMemory); the device is there for apps' own ashmem code
     setprop sys.use_memfd true
     # no camera service (the image has no cameraserver): system_server's camera callbacks then never retry media.camera
     setprop config.disable_cameraservice true

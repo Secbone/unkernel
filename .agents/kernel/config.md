@@ -311,9 +311,22 @@ IKCONFIG build on wasm`).
 `KW_ANDROID_MEMFD_ASHMEM` (patch `mm: let memfd files answer Android's
 ashmem ioctls`): memfd files answer Android's ashmem ioctls
 (`mm/memfd_ashmem.c`), so libcutils uses memfd for ashmem; mainline has
-no `/dev/ashmem`, and without either system_server, surfaceflinger's
-gralloc and audioserver fail to create shared memory. Nothing is ever
-purged: PIN answers not purged, and a range is always pinned.
+no `/dev/ashmem` (the variant's own is `KW_ANDROID_ASHMEM`, below), and
+without either system_server, surfaceflinger's gralloc and audioserver
+fail to create shared memory. Nothing is ever purged: PIN answers not
+purged, and a range is always pinned.
+
+`KW_ANDROID_ASHMEM` (patch `mm: an ashmem device on shmem files`):
+`/dev/ashmem` as Android's ashmem driver had it, its regions on shmem
+files (`mm/ashmem_dev.c`; the ioctl numbers are `mm/ashmem.h`). The
+system keeps memfd (`sys.use_memfd`), but apps' own ashmem code,
+Chromium's in the WebView cores that apps ship, opens the device and
+relies on what the driver promised: a region that `ASHMEM_SET_PROT_MASK`
+made read-only cannot be mapped writable at all, shared or private,
+which a sealed memfd cannot promise, and such a core stops on its check
+for it when it gets memfd. On the LineageOS 24 image the node is
+`crw-rw-rw- root root`. Nothing is purged either. `test/android/ashmem-device.c`
+checks it (testing.md, Quick checks).
 
 `KW_ANDROID_BPF_RINGBUF_FLAT` (patch `bpf: let ring buffers work under
 VMALLOC_FLAT`): a BPF ring buffer maps its data pages twice in a row in
@@ -380,6 +393,7 @@ line numbers in five WARN_ON()s of drm/virtio.
 | the DMA-BUF system heap | +868 B | +5,698 B | +6,296 B | +6,343 B |
 | `kernel/configs: let IKCONFIG build on wasm`, with IKCONFIG and IKCONFIG_PROC | +29,022 B | +26,622 B | +13,210 B | +12,916 B |
 | `mm: let memfd files answer Android's ashmem ioctls` (KW_ANDROID_MEMFD_ASHMEM) | +1,747 B | +2,266 B | +1,007 B | +1,000 B |
+| `mm: an ashmem device on shmem files` (KW_ANDROID_ASHMEM) | +1,868 B | +3,989 B | +2,770 B | +2,721 B |
 | `bpf: let ring buffers work under VMALLOC_FLAT` (KW_ANDROID_BPF_RINGBUF_FLAT) | +367 B | +656 B | +871 B | +851 B |
 | KW_ANDROID_EFFICIENT_UNALIGNED (in the arch patch) | -3,597 B | -9,263 B | -8,653 B | -8,653 B |
 | KW_ANDROID_IRQ_WORK_RAISE (in the arch patch) | -19 B | -709 B | 0 B | -58 B |

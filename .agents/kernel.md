@@ -49,6 +49,7 @@ kernel/build.sh patches  # kernel/tools/export-patches.sh: the patches and serie
   with it, percpu-km with it, BPF arena
   maps left out with it, the `folio_ref_add()` skip, `drop_caches()`
   for callers in the kernel, Android's ashmem ioctls on memfd files,
+   Android's ashmem device on shmem files,
   `kmalloc_nolock()` without NMIs),
   `BPF_CGDEV_ONLY` (a bpf(2) for cgroup
   device filters only), BPF ring buffers under `VMALLOC_FLAT`, 9p `metatimeout`, the kthread park
